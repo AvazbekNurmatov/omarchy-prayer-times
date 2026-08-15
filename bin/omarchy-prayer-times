@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""Prayer times for the Omarchy bar. Worldwide, with Uzbekistan served by islom.uz.
+
+The times are computed locally with a port of the adhan library, which is the
+same library islom.uz runs in the browser on its /taqvim page -- islom.uz has
+no prayer-times endpoint, it publishes coordinates and does the astronomy
+client-side. Reproducing that calculation gives the same numbers islom.uz
+shows, works offline, and generalises to anywhere on earth.
+
+Where the coordinates and the conventions come from depends on the city:
+
+  Uzbekistan   coordinates from islom.uz's own region table, and islom.uz's
+               own parameters (15.5 deg fajr and isha, Hanafi asr, Shom shown
+               four minutes after sunset). Falls back to scraping
+               namozvaqti.uz when islom.uz cannot be reached.
+               Verified against a headless render of https://islom.uz/taqvim:
+               every displayed time matches.
+
+  Elsewhere    coordinates from Open-Meteo geocoding and any of the standard
+               calculation methods (Muslim World League, Umm al-Qura, ISNA,
+               Karachi, Egyptian, Turkey, Tehran, ...). Falls back to the
+               Aladhan API, which resolves the city itself, when geocoding
+               cannot be reached.
+
+If no source answers, the last good result on disk is reported as stale.
+Output is a single JSON object on stdout; see build_payload().
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None
+
+ISLOM_REGIONS_URL = "https://new.islom.uz/api/v1/regions"
+NAMOZVAQTI_URL = "https://namozvaqti.uz/shahar/{city}"
+GEOCODE_URL = ("https://geocoding-api.open-meteo.com/v1/search"
+               "?name={name}&count=1&language=en&format=json")
+ALADHAN_URL = ("https://api.aladhan.com/v1/timingsByCity/{date}"
+               "?city={city}&country={country}&{params}")
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) omarchy-prayer-times/1.0"
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "omarchy")
+CACHE_FILE = os.path.join(STATE_DIR, "prayer-times.json")
+REGIONS_FILE = os.path.join(STATE_DIR, "prayer-times-regions.json")
+GEOCODE_FILE = os.path.join(STATE_DIR, "prayer-times-places.json")
+REGIONS_TTL = 7 * 24 * 3600
+
+# The six instants that make up a day, in order. Ishraq and Tahajjud are
+# reported separately: they are informational, not points the countdown walks.
+PRAYERS = ["fajr", "sunrise", "dhuhr", "asr", "maghrib", "isha"]
+
+LABELS = {
+    "en": {"fajr": "Fajr", "sunrise": "Sunrise", "dhuhr": "Dhuhr", "asr": "Asr",
+           "maghrib": "Maghrib", "isha": "Isha",
+           "ishraq": "Ishraq", "tahajjud": "Tahajjud"},
+    "uz": {"fajr": "Bomdod", "sunrise": "Quyosh", "dhuhr": "Peshin", "asr": "Asr",
+           "maghrib": "Shom", "isha": "Xufton",
+           "ishraq": "Ishroq", "tahajjud": "Tahajjud"},
+    "ar": {"fajr": "الفجر", "sunrise": "الشروق", "dhuhr": "الظهر", "asr": "العصر",
+           "maghrib": "المغرب", "isha": "العشاء",
+           "ishraq": "الإشراق", "tahajjud": "التهجد"},
+}
+
+NO_ADJUSTMENT = {"fajr": 0, "sunrise": 0, "dhuhr": 0, "asr": 0, "maghrib": 0, "isha": 0}
+
+
+def _method(fajr, isha, isha_interval=0, maghrib_angle=0, adjust=None,
+            rounding="nearest", madhab="shafi", label="", aladhan=None,
+            sunset_offset=0, presentation_offset=0):
+    params = dict(NO_ADJUSTMENT)
+    params.update(adjust or {})
+    return {
+        "fajr_angle": fajr, "isha_angle": isha, "isha_interval": isha_interval,
+        "maghrib_angle": maghrib_angle, "adjustments": params,
+        "rounding": rounding, "madhab": madhab, "label": label, "aladhan": aladhan,
+        # Minutes after sunset this method defines Maghrib at (Aladhan
+        # publishes these for Jordan and Lisbon).
+        "sunset_offset": sunset_offset,
+        # A local authority's display convention rather than part of the
+        # calculation -- islom.uz shows Shom four minutes after sunset.
+        "presentation_offset": presentation_offset,
+    }
+
+
+# adhan's CalculationMethod table, plus the parameters islom.uz uses for
+# Uzbekistan (adhan's "Other" with both twilight angles at 15.5).
+METHODS = {
+    "uzbekistan": _method(15.5, 15.5, madhab="hanafi", label="Uzbekistan (islom.uz)",
+                          aladhan="method=99&methodSettings=15.5,null,15.5",
+                          presentation_offset=4),
+    "muslim-world-league": _method(18, 17, adjust={"dhuhr": 1},
+                                   label="Muslim World League", aladhan="method=3"),
+    "egyptian": _method(19.5, 17.5, adjust={"dhuhr": 1},
+                        label="Egyptian General Authority", aladhan="method=5"),
+    "karachi": _method(18, 18, adjust={"dhuhr": 1}, madhab="hanafi",
+                       label="University of Islamic Sciences, Karachi", aladhan="method=1"),
+    "umm-al-qura": _method(18.5, 0, isha_interval=90,
+                           label="Umm al-Qura, Makkah", aladhan="method=4"),
+    "dubai": _method(18.2, 18.2, adjust={"sunrise": -3, "dhuhr": 3, "asr": 3, "maghrib": 3},
+                     label="Dubai", aladhan="method=16"),
+    "moonsighting": _method(18, 18, adjust={"dhuhr": 5, "maghrib": 3},
+                            label="Moonsighting Committee", aladhan="method=15"),
+    "north-america": _method(15, 15, adjust={"dhuhr": 1},
+                             label="ISNA, North America", aladhan="method=2"),
+    "kuwait": _method(18, 17.5, label="Kuwait", aladhan="method=9"),
+    "qatar": _method(18, 0, isha_interval=90, label="Qatar", aladhan="method=10"),
+    "singapore": _method(20, 18, adjust={"dhuhr": 1}, rounding="up",
+                         label="Singapore", aladhan="method=11"),
+    "tehran": _method(17.7, 14, maghrib_angle=4.5, label="Tehran", aladhan="method=7"),
+    "turkey": _method(18, 17, adjust={"sunrise": -7, "dhuhr": 5, "asr": 4, "maghrib": 7},
+                      label="Diyanet, Turkey", aladhan="method=13"),
+    "russia": _method(16, 15, adjust={"dhuhr": 1}, madhab="hanafi",
+                      label="Spiritual Administration, Russia", aladhan="method=14"),
+    "gulf": _method(19.5, 0, isha_interval=90, label="Gulf Region", aladhan="method=8"),
+    "jakim": _method(20, 18, label="JAKIM, Malaysia", aladhan="method=17"),
+    "kemenag": _method(20, 18, label="Kemenag, Indonesia", aladhan="method=20"),
+    "tunisia": _method(18, 18, label="Tunisia", aladhan="method=18"),
+    "algeria": _method(18, 17, label="Algeria", aladhan="method=19"),
+    "morocco": _method(19, 17, label="Morocco", aladhan="method=21"),
+    "jordan": _method(18, 18, sunset_offset=5,
+                      label="Ministry of Awqaf, Jordan", aladhan="method=23"),
+    "france": _method(12, 12, label="UOIF, France", aladhan="method=12"),
+    "portugal": _method(18, 0, isha_interval=77, sunset_offset=3,
+                        label="Islamic Community of Lisbon", aladhan="method=22"),
+    "jafari": _method(16, 14, maghrib_angle=4,
+                      label="Shia Ithna-Ashari, Qum", aladhan="method=0"),
+}
+
+# Which convention a country's own religious authority publishes. Angles are
+# cross-checked against Aladhan's published method parameters; the asr rule is
+# the uncertain half, so every entry carries how far it has actually been
+# checked:
+#
+#   "authority"  compared against that authority's own published table
+#   "default"    the conventional pairing, believed right but NOT verified
+#
+# `bin/verify-prayer-times` measures the drift and is what promotes an entry
+# from default to authority. Do not upgrade a flag by hand.
+#
+# Note Turkey: Diyanet is Hanafi country but publishes a standard (shadow x1)
+# asr, so it is deliberately not marked hanafi here.
+COUNTRY_DEFAULTS = {
+    "UZ": ("uzbekistan", "hanafi", "authority"),
+
+    "PK": ("karachi", "hanafi", "default"),
+    "IN": ("karachi", "hanafi", "default"),
+    "BD": ("karachi", "hanafi", "default"),
+    "AF": ("karachi", "hanafi", "default"),
+    "KZ": ("muslim-world-league", "hanafi", "default"),
+    "KG": ("muslim-world-league", "hanafi", "default"),
+    "TJ": ("muslim-world-league", "hanafi", "default"),
+    "TM": ("muslim-world-league", "hanafi", "default"),
+
+    "SA": ("umm-al-qura", "shafi", "default"),
+    "YE": ("umm-al-qura", "shafi", "default"),
+    "AE": ("dubai", "shafi", "default"),
+    "KW": ("kuwait", "shafi", "default"),
+    "QA": ("qatar", "shafi", "default"),
+    "BH": ("gulf", "shafi", "default"),
+    "OM": ("gulf", "shafi", "default"),
+    "EG": ("egyptian", "shafi", "default"),
+    "JO": ("jordan", "shafi", "default"),
+    "TR": ("turkey", "shafi", "default"),
+    "IR": ("jafari", "shafi", "default"),
+    "RU": ("russia", "hanafi", "default"),
+    "MA": ("morocco", "shafi", "default"),
+    "DZ": ("algeria", "shafi", "default"),
+    "TN": ("tunisia", "shafi", "default"),
+    "MY": ("jakim", "shafi", "default"),
+    "ID": ("kemenag", "shafi", "default"),
+    "SG": ("singapore", "shafi", "default"),
+    "US": ("north-america", "shafi", "default"),
+    "CA": ("north-america", "shafi", "default"),
+    "FR": ("france", "shafi", "default"),
+    "PT": ("portugal", "shafi", "default"),
+}
+
+# Uzbek Cyrillic -> Latin, only far enough to turn an islom.uz region name into
+# the slug namozvaqti.uz uses in its URLs, so the two can be matched by name
+# without maintaining a table of 91 cities by hand.
+TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "ғ": "gh", "д": "d", "е": "e",
+    "ё": "yo", "ж": "j", "з": "z", "и": "i", "й": "y", "к": "k", "қ": "q",
+    "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s",
+    "т": "t", "у": "u", "ў": "o", "ф": "f", "х": "x", "ҳ": "h", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "", "ь": "", "э": "e", "ю": "yu",
+    "я": "ya", "ы": "i",
+}
+
+
+def slugify(name):
+    out = []
+    for ch in str(name).strip().lower():
+        if ch in TRANSLIT:
+            out.append(TRANSLIT[ch])
+        elif ch.isalnum():
+            out.append(ch)
+    return "".join(out)
+
+
+def zone(name):
+    if name and ZoneInfo is not None:
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+# --------------------------------------------------------------------------
+# Astronomy: a port of adhan-js, which is the library islom.uz runs in-page.
+# --------------------------------------------------------------------------
+
+rad = math.radians
+deg = math.degrees
+
+
+def unwind(a):
+    return a - 360.0 * math.floor(a / 360.0)
+
+
+def quadrant_shift(angle):
+    if -180 <= angle <= 180:
+        return angle
+    return angle - 360.0 * round(angle / 360.0)
+
+
+def julian_day(year, month, day, hours=0.0):
+    if month <= 2:
+        year -= 1
+        month += 12
+    a = math.floor(year / 100)
+    b = 2 - a + math.floor(a / 4)
+    return (math.floor(365.25 * (year + 4716)) + math.floor(30.6001 * (month + 1))
+            + day + hours / 24 + b - 1524.5)
+
+
+def _solar_eq_center(T, M):
+    Mr = rad(M)
+    return (math.sin(Mr) * (1.914602 - 0.004817 * T - 0.000014 * T * T)
+            + math.sin(2 * Mr) * (0.019993 - 0.000101 * T)
+            + math.sin(3 * Mr) * 0.000289)
+
+
+class SolarCoordinates:
+    def __init__(self, jd):
+        T = (jd - 2451545.0) / 36525
+        L0 = unwind(280.4664567 + 36000.76983 * T + 0.0003032 * T * T)
+        Lp = unwind(218.3165 + 481267.8813 * T)
+        omega = unwind(125.04452 - 1934.136261 * T + 0.0020708 * T * T + T ** 3 / 450000)
+        M = unwind(357.52911 + 35999.05029 * T - 0.0001537 * T * T)
+
+        lam = rad(unwind(L0 + _solar_eq_center(T, M) - 0.00569
+                         - 0.00478 * math.sin(rad(125.04 - 1934.136 * T))))
+
+        theta0 = unwind(280.46061837 + 360.98564736629 * (T * 36525)
+                        + 0.000387933 * T * T - T ** 3 / 38710000)
+        dpsi = ((-17.2 / 3600) * math.sin(rad(omega))
+                - (-1.32 / 3600) * math.sin(2 * rad(L0))
+                - (0.23 / 3600) * math.sin(2 * rad(Lp))
+                + (0.21 / 3600) * math.sin(2 * rad(omega)))
+        deps = ((9.2 / 3600) * math.cos(rad(omega))
+                + (0.57 / 3600) * math.cos(2 * rad(L0))
+                + (0.10 / 3600) * math.cos(2 * rad(Lp))
+                - (0.09 / 3600) * math.cos(2 * rad(omega)))
+        eps0 = 23.439291 - 0.013004167 * T - 0.0000001639 * T * T + 0.0000005036 * T ** 3
+        eps_app = rad(eps0 + 0.00256 * math.cos(rad(125.04 - 1934.136 * T)))
+
+        self.declination = deg(math.asin(math.sin(eps_app) * math.sin(lam)))
+        self.right_ascension = unwind(
+            deg(math.atan2(math.cos(eps_app) * math.sin(lam), math.cos(lam))))
+        self.apparent_sidereal_time = theta0 + (dpsi * 3600 * math.cos(rad(eps0 + deps))) / 3600
+
+
+def _interpolate(y2, y1, y3, f):
+    a, b = y2 - y1, y3 - y2
+    return y2 + (f / 2) * (a + b + f * (b - a))
+
+
+def _interpolate_angles(y2, y1, y3, f):
+    a, b = unwind(y2 - y1), unwind(y3 - y2)
+    return y2 + (f / 2) * (a + b + f * (b - a))
+
+
+class SolarTime:
+    def __init__(self, year, month, day, lat, lon):
+        jd = julian_day(year, month, day)
+        self.prev = SolarCoordinates(jd - 1)
+        self.solar = SolarCoordinates(jd)
+        self.next = SolarCoordinates(jd + 1)
+        self.lat, self.lon = lat, lon
+
+        v = (self.solar.right_ascension - lon - self.solar.apparent_sidereal_time) / 360
+        self.m0 = v - math.floor(v)
+
+        theta = unwind(self.solar.apparent_sidereal_time + 360.985647 * self.m0)
+        a = unwind(_interpolate_angles(self.solar.right_ascension,
+                                       self.prev.right_ascension,
+                                       self.next.right_ascension, self.m0))
+        self.transit = (self.m0 + quadrant_shift(theta + lon - a) / -360) * 24
+
+        self.sunrise = self.hour_angle(-50.0 / 60.0, False)
+        self.sunset = self.hour_angle(-50.0 / 60.0, True)
+
+    def hour_angle(self, angle, after_transit):
+        lat, lon = self.lat, self.lon
+        decl = self.solar.declination
+        term1 = ((math.sin(rad(angle)) - math.sin(rad(lat)) * math.sin(rad(decl)))
+                 / (math.cos(rad(lat)) * math.cos(rad(decl))))
+        if term1 > 1 or term1 < -1:
+            return float("nan")  # sun never reaches this angle: polar day or night
+        h0 = deg(math.acos(term1))
+        m = self.m0 + h0 / 360 if after_transit else self.m0 - h0 / 360
+        theta = unwind(self.solar.apparent_sidereal_time + 360.985647 * m)
+        a = unwind(_interpolate_angles(self.solar.right_ascension,
+                                       self.prev.right_ascension,
+                                       self.next.right_ascension, m))
+        delta = _interpolate(decl, self.prev.declination, self.next.declination, m)
+        H = theta + lon - a
+        altitude = deg(math.asin(math.sin(rad(lat)) * math.sin(rad(delta))
+                                 + math.cos(rad(lat)) * math.cos(rad(delta)) * math.cos(rad(H))))
+        denom = 360 * math.cos(rad(delta)) * math.cos(rad(lat)) * math.sin(rad(H))
+        return (m + (altitude - angle) / denom) * 24
+
+    def afternoon(self, shadow_length):
+        tangent = abs(self.lat - self.solar.declination)
+        angle = deg(math.atan(1.0 / (shadow_length + math.tan(rad(tangent)))))
+        return self.hour_angle(angle, True)
+
+
+def _utc_at(year, month, day, hours):
+    if hours is None or hours != hours:  # None or NaN
+        return None
+    return datetime(year, month, day, tzinfo=timezone.utc) + timedelta(hours=hours)
+
+
+def _round(dt, mode, offset_minutes=0):
+    if dt is None:
+        return None
+    dt = dt + timedelta(minutes=offset_minutes)
+    second = dt.second
+    dt = dt.replace(second=0, microsecond=0)
+    if mode == "up":
+        return dt + timedelta(minutes=1) if second else dt
+    return dt + timedelta(minutes=1) if second >= 30 else dt
+
+
+def prayer_times(date, lat, lon, method, madhab):
+    """The instants a given method produces for a place, as UTC datetimes."""
+    shadow_length = 2 if madhab == "hanafi" else 1
+    y, m, d = date.year, date.month, date.day
+    st = SolarTime(y, m, d, lat, lon)
+    sunrise = _utc_at(y, m, d, st.sunrise)
+    sunset = _utc_at(y, m, d, st.sunset)
+    if sunrise is None or sunset is None:
+        raise RuntimeError("the sun does not rise or set here today")
+
+    tomorrow = date + timedelta(days=1)
+    st_next = SolarTime(tomorrow.year, tomorrow.month, tomorrow.day, lat, lon)
+    tomorrow_sunrise = _utc_at(tomorrow.year, tomorrow.month, tomorrow.day, st_next.sunrise)
+    tomorrow_fajr = _utc_at(tomorrow.year, tomorrow.month, tomorrow.day,
+                            st_next.hour_angle(-method["fajr_angle"], False))
+    if tomorrow_sunrise is None:
+        tomorrow_sunrise = sunrise + timedelta(days=1)
+    night = (tomorrow_sunrise - sunset).total_seconds()
+
+    # Above roughly 48 degrees the twilight angles stop being reachable for part
+    # of the year; adhan's middle-of-the-night rule keeps fajr and isha inside
+    # the night instead of returning nothing.
+    fajr = _utc_at(y, m, d, st.hour_angle(-method["fajr_angle"], False))
+    safe_fajr = sunrise - timedelta(seconds=0.5 * night)
+    if fajr is None or fajr < safe_fajr:
+        fajr = safe_fajr
+
+    maghrib = sunset
+    if method["isha_interval"] > 0:
+        isha = sunset + timedelta(minutes=method["isha_interval"])
+    else:
+        isha = _utc_at(y, m, d, st.hour_angle(-method["isha_angle"], True))
+        safe_isha = sunset + timedelta(seconds=0.5 * night)
+        if isha is None or isha > safe_isha:
+            isha = safe_isha
+
+    if method["maghrib_angle"]:
+        angled = _utc_at(y, m, d, st.hour_angle(-method["maghrib_angle"], True))
+        if angled is not None and sunset < angled < isha:
+            maghrib = angled
+
+    offset = method["sunset_offset"] + method.get("presentation_offset", 0)
+    if offset:
+        maghrib = maghrib + timedelta(minutes=offset)
+
+    if tomorrow_fajr is None:
+        tomorrow_fajr = fajr + timedelta(days=1)
+    tahajjud = sunset + timedelta(seconds=2 * (tomorrow_fajr - sunset).total_seconds() / 3)
+
+    adjust, mode = method["adjustments"], method["rounding"]
+    return {
+        "fajr": _round(fajr, mode, adjust["fajr"]),
+        "sunrise": _round(sunrise, mode, adjust["sunrise"]),
+        "ishraq": _round(sunrise + timedelta(minutes=20), mode, adjust["sunrise"]),
+        "dhuhr": _round(_utc_at(y, m, d, st.transit), mode, adjust["dhuhr"]),
+        "asr": _round(_utc_at(y, m, d, st.afternoon(shadow_length)), mode, adjust["asr"]),
+        "maghrib": _round(maghrib, mode, adjust["maghrib"]),
+        "isha": _round(isha, mode, adjust["isha"]),
+        "tahajjud": _round(tahajjud, mode),
+    }
+
+
+# --------------------------------------------------------------------------
+# Sources
+# --------------------------------------------------------------------------
+
+def http_get(url, timeout=8, plain=False):
+    # wttr.in decides between HTML and plain text purely from the User-Agent,
+    # and answers a browser with a full web page, so ask as a console client.
+    headers = ({"User-Agent": "curl/8.0.0", "Accept": "text/plain"} if plain
+               else {"User-Agent": USER_AGENT,
+                     "Accept": "application/json, text/html;q=0.9"})
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def write_json(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def cache_key(city, method_key, madhab):
+    return "%s|%s|%s" % (slugify(city), method_key, madhab)
+
+
+def read_cache(key):
+    """Last good answer for this place, never another place's.
+
+    Prefers the exact convention, then settles for any entry for the same city:
+    when every source is down the country may not have been identified, so the
+    method in the key can differ from the one the cached run resolved.
+    """
+    store = read_json(CACHE_FILE)
+    if not isinstance(store, dict):
+        return None
+
+    def usable(entry):
+        return isinstance(entry, dict) and entry.get("entries")
+
+    if usable(store.get(key)):
+        return store[key]
+
+    slug = key.split("|", 1)[0]
+    for candidate, entry in store.items():
+        if candidate.split("|", 1)[0] == slug and usable(entry):
+            return entry
+    return None
+
+
+def write_cache(key, payload):
+    store = read_json(CACHE_FILE)
+    if not isinstance(store, dict):
+        store = {}
+    store[key] = payload
+    write_json(CACHE_FILE, store)
+
+
+def load_regions(timeout, allow_network=True):
+    """islom.uz's region table, cached for a week."""
+    cached = read_json(REGIONS_FILE)
+    now = datetime.now(timezone.utc).timestamp()
+    if cached and isinstance(cached.get("regions"), list):
+        if now - float(cached.get("fetched_at", 0)) < REGIONS_TTL:
+            return cached["regions"]
+
+    if allow_network:
+        try:
+            regions = json.loads(http_get(ISLOM_REGIONS_URL, timeout))
+            if isinstance(regions, list) and regions:
+                write_json(REGIONS_FILE, {"fetched_at": now, "regions": regions})
+                return regions
+        except Exception:
+            pass
+
+    if cached and isinstance(cached.get("regions"), list):
+        return cached["regions"]  # expired, but better than nothing
+    return None
+
+
+def islom_place(city, timeout, allow_network=True):
+    """A place record for a city islom.uz publishes, or None if it isn't one."""
+    regions = load_regions(timeout, allow_network)
+    if not regions:
+        return None
+    wanted = slugify(city)
+    for key in ("name", "name_ru"):
+        for region in regions:
+            if slugify(region.get(key, "")) == wanted:
+                return {
+                    "name": region.get("name", city),
+                    "country": "Uzbekistan",
+                    "latitude": float(region["latitude"]),
+                    "longitude": float(region["longitude"]),
+                    "timezone": "Asia/Tashkent",
+                    "country_code": "UZ",
+                    "uzbek": True,
+                }
+    return None
+
+
+def geocode(city, timeout, allow_network=True):
+    """Coordinates for any city, via Open-Meteo. Cached forever; cities do not move."""
+    cache = read_json(GEOCODE_FILE) or {}
+    key = slugify(city)
+    if key in cache:
+        return cache[key]
+    if not allow_network:
+        return None
+
+    data = json.loads(http_get(GEOCODE_URL.format(name=urllib.parse.quote(city)), timeout))
+    results = data.get("results") or []
+    if not results:
+        raise RuntimeError("no place called %r" % city)
+    hit = results[0]
+    place = {
+        "name": hit.get("name", city),
+        "country": hit.get("country", ""),
+        # Aladhan resolves ISO codes reliably; it silently answers for the
+        # wrong place when handed a display name like "Republic of Turkiye".
+        "country_code": hit.get("country_code", ""),
+        "latitude": float(hit["latitude"]),
+        "longitude": float(hit["longitude"]),
+        "timezone": hit.get("timezone") or None,
+        "uzbek": hit.get("country_code") == "UZ",
+    }
+    cache[key] = place
+    write_json(GEOCODE_FILE, cache)
+    return place
+
+
+WEATHER_LOCATION = os.path.join(STATE_DIR, "settings", "weather.json")
+WTTR_LOCATION_URL = "https://wttr.in/?format=%l"
+
+
+def named_place(city, timeout, allow_network=True, source="setting"):
+    """islom.uz's own table first, so Uzbek cities keep islom.uz's coordinates."""
+    place = islom_place(city, timeout, allow_network)
+    if not place:
+        place = geocode(city, timeout, allow_network)
+    if place:
+        return dict(place, location_source=source)
+    return None
+
+
+def reverse_place(lat, lon, timeout, allow_network=True, name="", source="ip"):
+    """A place we already have coordinates for; only the label is missing."""
+    country_code = ""
+    country = ""
+    # Uzbek coordinates should still get islom.uz's conventions, so match the
+    # nearest region it publishes before falling back to a bare label.
+    regions = load_regions(timeout, allow_network) or []
+    best, best_d2 = None, None
+    for region in regions:
+        try:
+            d2 = (float(region["latitude"]) - lat) ** 2 + (float(region["longitude"]) - lon) ** 2
+        except (TypeError, ValueError, KeyError):
+            continue
+        if best_d2 is None or d2 < best_d2:
+            best, best_d2 = region, d2
+    # Roughly 75 km; close enough that the region's own table is the right one.
+    if best is not None and best_d2 is not None and best_d2 < 0.5:
+        return {
+            "name": best.get("name", name or "Here"),
+            "country": "Uzbekistan", "country_code": "UZ",
+            "latitude": float(best["latitude"]), "longitude": float(best["longitude"]),
+            "timezone": "Asia/Tashkent", "uzbek": True, "location_source": source,
+        }
+
+    return {
+        "name": name or ("%.3f, %.3f" % (lat, lon)),
+        "country": country, "country_code": country_code,
+        "latitude": lat, "longitude": lon,
+        "timezone": None, "uzbek": False, "location_source": source,
+    }
+
+
+def parse_coords(text):
+    """'41.6667,69.2882' -> (lat, lon). wttr.in answers this way as often as
+    it answers with a city, and omarchy-weather-location truncates it at the
+    comma, so a bare '41.666700' has to be recognised as half a pair too."""
+    raw = str(text or "").strip()
+    m = re.match(r"^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$", raw)
+    if m:
+        return float(m.group(1)), float(m.group(2))
+    return None
+
+
+def weather_widget_location():
+    """Omarchy's weather widget stores its location here; reuse it so the two
+    widgets agree without this plugin owning a second copy."""
+    data = read_json(WEATHER_LOCATION)
+    if not isinstance(data, dict):
+        return None
+    name = data.get("name")
+    name = name.strip() if isinstance(name, str) else ""
+    try:
+        lat, lon = float(data["latitude"]), float(data["longitude"])
+        return {"coords": (lat, lon), "name": name}
+    except (TypeError, ValueError, KeyError):
+        return {"coords": None, "name": name} if name else None
+
+
+def ip_location(timeout):
+    """Whereabouts from the IP address. Unreliable: it returns a city name
+    sometimes and a coordinate pair other times, and either can be well wide
+    of the mark, so whatever it gives is reported as such rather than trusted
+    silently."""
+    try:
+        text = http_get(WTTR_LOCATION_URL, min(timeout, 5), plain=True).strip()
+    except Exception:
+        return None
+    if not text or len(text) > 80 or "<" in text:
+        return None
+    coords = parse_coords(text)
+    if coords:
+        return {"coords": coords, "name": ""}
+    return {"coords": None, "name": text.split(",")[0].strip()}
+
+
+def resolve_place(city, timeout, allow_network=True):
+    """Where the user is, in the order that most deserves to be believed:
+    what they configured, then the weather widget's location, then the IP."""
+    city = str(city or "").strip()
+    if city and city.lower() != "auto":
+        place = named_place(city, timeout, allow_network, "setting")
+        if place:
+            return place
+        raise RuntimeError("could not locate %r" % city)
+
+    stored = weather_widget_location()
+    if stored:
+        if stored["coords"]:
+            return reverse_place(stored["coords"][0], stored["coords"][1], timeout,
+                                 allow_network, stored["name"], "weather.json")
+        place = named_place(stored["name"], timeout, allow_network, "weather.json")
+        if place:
+            return place
+
+    if allow_network:
+        detected = ip_location(timeout)
+        if detected:
+            if detected["coords"]:
+                return reverse_place(detected["coords"][0], detected["coords"][1], timeout,
+                                     allow_network, detected["name"], "ip")
+            place = named_place(detected["name"], timeout, allow_network, "ip")
+            if place:
+                return place
+
+    raise RuntimeError("no location configured and none could be detected")
+
+
+NAMOZVAQTI_IDS = {
+    "fajr": "bomdod", "sunrise": "quyosh", "dhuhr": "peshin",
+    "asr": "asr", "maghrib": "shom", "isha": "hufton",
+}
+
+
+def from_namozvaqti(city, date, timeout, tz):
+    """Uzbekistan-only fallback: the times printed on namozvaqti.uz."""
+    url = NAMOZVAQTI_URL.format(city=slugify(city))
+    html = http_get(url, timeout)
+
+    times = {}
+    for key, element_id in NAMOZVAQTI_IDS.items():
+        match = re.search(r'id="%s"[^>]*>\s*([0-2]?\d:[0-5]\d)' % element_id, html)
+        if not match:
+            raise RuntimeError("%s not found on the page" % key)
+        hour, minute = (int(part) for part in match.group(1).split(":"))
+        times[key] = datetime(date.year, date.month, date.day, hour, minute,
+                              tzinfo=tz).astimezone(timezone.utc)
+
+    name = city.capitalize()
+    title = re.search(r"<title>(.*?)</title>", html, re.S)
+    if title:
+        named = re.search(r"\(([^)]+)\)", title.group(1))
+        if named:
+            name = named.group(1).strip()
+    return times, name
+
+
+ALADHAN_KEYS = {"fajr": "Fajr", "sunrise": "Sunrise", "dhuhr": "Dhuhr",
+                "asr": "Asr", "maghrib": "Maghrib", "isha": "Isha"}
+
+
+def from_aladhan(place, date, timeout, method, madhab, tz):
+    """Worldwide fallback. Aladhan can resolve the city itself when we have no
+    coordinates of our own, which is the only situation this gets used in."""
+    params = method["aladhan"] or "method=3"
+    params += "&school=%d" % (1 if madhab == "hanafi" else 0)
+    if place.get("timezone"):
+        params += "&timezonestring=" + urllib.parse.quote(place["timezone"])
+
+    if place.get("latitude") is not None:
+        url = ("https://api.aladhan.com/v1/timings/%s?latitude=%s&longitude=%s&%s"
+               % (date.strftime("%d-%m-%Y"), place["latitude"], place["longitude"], params))
+    else:
+        url = ALADHAN_URL.format(
+            date=date.strftime("%d-%m-%Y"),
+            city=urllib.parse.quote(place.get("name", "")),
+            country=urllib.parse.quote(place.get("country_code") or place.get("country") or ""),
+            params=params)
+    data = json.loads(http_get(url, timeout))
+    timings = (data.get("data") or {}).get("timings") or {}
+
+    times = {}
+    for key, field in ALADHAN_KEYS.items():
+        raw = timings.get(field)
+        if not raw:
+            raise RuntimeError("%s missing from the response" % key)
+        hour, minute = (int(part) for part in raw.split(" ")[0].split(":"))
+        times[key] = datetime(date.year, date.month, date.day, hour, minute,
+                              tzinfo=tz).astimezone(timezone.utc)
+    return times
+
+
+# --------------------------------------------------------------------------
+# Payload
+# --------------------------------------------------------------------------
+
+HIJRI_MONTHS = ["Muharram", "Safar", "Rabi al-Awwal", "Rabi al-Thani",
+                "Jumada al-Ula", "Jumada al-Akhirah", "Rajab", "Shaban",
+                "Ramadan", "Shawwal", "Dhu al-Qadah", "Dhu al-Hijjah"]
+HIJRI_FILE = os.path.join(STATE_DIR, "prayer-times-hijri.json")
+
+
+def tabular_hijri(date):
+    """The arithmetical Islamic calendar. Self-contained and offline, but it
+    is a fixed cycle rather than an observation, so it can sit a day either
+    side of what a given authority declares."""
+    jd = int(julian_day(date.year, date.month, date.day) + 0.5)
+    days = jd - 1948440 + 10632
+    n = (days - 1) // 10631
+    days = days - 10631 * n + 354
+    j = ((10985 - days) // 5316) * ((50 * days) // 17719) \
+        + (days // 5670) * ((43 * days) // 15238)
+    days = days - ((30 - j) // 15) * ((17719 * j) // 50) \
+        - (j // 16) * ((15238 * j) // 43) + 29
+    month = (24 * days) // 709
+    day = days - (709 * month) // 24
+    year = 30 * n + j - 30
+    return year, month, day
+
+
+def hijri_for(date, timeout, allow_network=True):
+    """Aladhan's conversion when it can be reached, cached for the day, with
+    the arithmetical calendar as the offline answer. Flagged either way."""
+    key = date.strftime("%Y-%m-%d")
+    cached = read_json(HIJRI_FILE)
+    if isinstance(cached, dict) and cached.get("date") == key:
+        return cached.get("text", ""), cached.get("exact", False)
+
+    if allow_network:
+        try:
+            data = json.loads(http_get(
+                "https://api.aladhan.com/v1/gToH/" + date.strftime("%d-%m-%Y"), timeout))
+            h = data["data"]["hijri"]
+            text = "%s %s %sH" % (h["day"], h["month"]["en"], h["year"])
+            write_json(HIJRI_FILE, {"date": key, "text": text, "exact": True})
+            return text, True
+        except Exception:
+            pass
+
+    year, month, day = tabular_hijri(date)
+    month_name = HIJRI_MONTHS[month - 1] if 1 <= month <= 12 else "?"
+    return "%d %s %dH" % (day, month_name, year), False
+
+
+def build_payload(times, place, date, tz, names, source, source_url,
+                  method_key, madhab, tomorrow_times=None, confidence="default",
+                  hijri=("", False)):
+    labels = LABELS.get(names, LABELS["en"])
+
+    def row(key, moment, tomorrow=False):
+        return {
+            "key": key,
+            "label": labels.get(key, key.title()),
+            "time": moment.astimezone(tz).strftime("%H:%M"),
+            "epoch": int(moment.timestamp()),
+            "tomorrow": tomorrow,
+        }
+
+    entries = [row(key, times[key]) for key in PRAYERS if times.get(key)]
+    extras = [row(key, times[key]) for key in ("ishraq", "tahajjud") if times.get(key)]
+
+    # Tomorrow's first prayer, so the countdown still has somewhere to point
+    # between the last prayer of the night and midnight.
+    if tomorrow_times and tomorrow_times.get("fajr"):
+        entries.append(row("fajr", tomorrow_times["fajr"], tomorrow=True))
+
+    return {
+        "ok": True,
+        "stale": False,
+        "source": source,
+        "source_url": source_url,
+        "city": place["name"],
+        "country": place.get("country", ""),
+        "city_slug": slugify(place["name"]),
+        "latitude": place.get("latitude"),
+        "longitude": place.get("longitude"),
+        "method": method_key,
+        "method_label": METHODS[method_key]["label"],
+        "madhab": madhab,
+        # How far the convention behind these times has actually been
+        # checked: "authority", "default", "fallback" or "user".
+        "confidence": confidence,
+        # Where the location came from: "setting", "weather.json", "ip"
+        # or "cache". IP detection is frequently wide of the mark, so the
+        # popup says so rather than quietly showing the wrong city.
+        "location_source": place.get("location_source", "setting"),
+        "hijri": hijri[0],
+        "hijri_exact": hijri[1],
+        "date": date.strftime("%Y-%m-%d"),
+        "timezone": str(getattr(tz, "key", tz)),
+        "entries": entries,
+        "extras": extras,
+        "fetched_at": int(datetime.now(timezone.utc).timestamp()),
+        "error": None,
+    }
+
+
+def settings_for(place, method_key, madhab, names):
+    """The conventions the user's own country publishes, where we know them.
+
+    Falls back to Muslim World League with a standard asr, which is the usual
+    neutral choice, but says so via the confidence flag rather than implying
+    it is what the local authority uses.
+    """
+    country = (place.get("country_code") or "").upper()
+    default_method, default_madhab, confidence = COUNTRY_DEFAULTS.get(
+        country, ("muslim-world-league", "shafi", "fallback"))
+
+    if method_key == "auto":
+        method_key = default_method
+    else:
+        confidence = "user"
+    if madhab == "auto":
+        madhab = default_madhab
+    else:
+        confidence = "user"
+    if names == "auto":
+        names = "uz" if country == "UZ" else "en"
+    return method_key, madhab, names, confidence
+
+
+def resolve(city, source, timeout, method_key, madhab, names, tz_name,
+            allow_network=True):
+    """Compute locally where we can, ask a remote source where we cannot."""
+    errors = []
+    place = None
+    # Remembered so a source that identifies the country later can still pick
+    # the conventions the user left on "auto".
+    method_arg, names_arg = method_key, names
+
+    try:
+        place = resolve_place(city, timeout, allow_network)
+    except Exception as exc:
+        errors.append("location: %s" % exc)
+
+    if place is not None:
+        tz = zone(tz_name or place.get("timezone"))
+        today = datetime.now(tz).date()
+        method_key, madhab, names, confidence = settings_for(place, method_key, madhab, names)
+        method = METHODS[method_key]
+        hijri = hijri_for(today, timeout, allow_network)
+
+        if source in ("auto", "calculated"):
+            try:
+                times = prayer_times(today, place["latitude"], place["longitude"],
+                                     method, madhab)
+                tomorrow = prayer_times(today + timedelta(days=1), place["latitude"],
+                                        place["longitude"], method, madhab)
+                label = "islom.uz" if method_key == "uzbekistan" and place.get("uzbek") \
+                    else "calculated"
+                url = "https://islom.uz/taqvim" if label == "islom.uz" else None
+                return build_payload(times, place, today, tz, names, label, url,
+                                     method_key, madhab, tomorrow, confidence, hijri)
+            except Exception as exc:
+                errors.append("calculated: %s" % exc)
+    else:
+        tz = zone(tz_name)
+        today = datetime.now(tz).date()
+        # Nothing could locate the city, so which country it is in is unknown
+        # rather than known-not-Uzbekistan. Leaving it None lets both remote
+        # sources have a turn below.
+        place = {"name": city.capitalize(), "country": "", "uzbek": None}
+        method_key, madhab, names, confidence = settings_for(place, method_key, madhab, names)
+
+    # Remote fallbacks: namozvaqti.uz for Uzbekistan, Aladhan everywhere else.
+    uzbek = place.get("uzbek")
+    if source in ("auto", "namozvaqti") and (uzbek is not False or source == "namozvaqti"):
+        try:
+            times, name = from_namozvaqti(city, today, timeout, tz)
+            place = dict(place, name=name, country="Uzbekistan", uzbek=True)
+            # Answering at all proves this is an Uzbek city, which settles the
+            # conventions the failed lookup left us guessing at.
+            local_names = "uz" if names_arg == "auto" else names
+            local_method = "uzbekistan" if method_arg == "auto" else method_key
+            return build_payload(times, place, today, tz, local_names, "namozvaqti.uz",
+                                 NAMOZVAQTI_URL.format(city=slugify(city)),
+                                 local_method, madhab, None, confidence,
+                                 hijri_for(today, timeout, allow_network))
+        except Exception as exc:
+            errors.append("namozvaqti.uz: %s" % exc)
+
+    if source in ("auto", "aladhan") and (uzbek is not True or source == "aladhan"):
+        try:
+            times = from_aladhan(place, today, timeout,
+                                 METHODS[method_key], madhab, tz)
+            return build_payload(times, place, today, tz, names, "aladhan.com",
+                                 "https://aladhan.com/", method_key, madhab,
+                                 None, confidence,
+                                 hijri_for(today, timeout, allow_network))
+        except Exception as exc:
+            errors.append("aladhan.com: %s" % exc)
+
+    cached = read_cache(cache_key(city, method_key, madhab))
+    if cached:
+        cached["stale"] = True
+        cached["error"] = "; ".join(errors)
+        return cached
+
+    return {
+        "ok": False, "stale": True, "source": None, "source_url": None,
+        "city": city, "country": "", "city_slug": slugify(city),
+        "method": method_key, "method_label": METHODS[method_key]["label"],
+        "madhab": madhab, "date": today.strftime("%Y-%m-%d"),
+        "timezone": str(getattr(tz, "key", tz)),
+        "entries": [], "extras": [], "fetched_at": None,
+        "error": "; ".join(errors) or "no source reachable",
+    }
+
+
+def compare(city, timeout, method_key, madhab, names, tz_name):
+    """Print every source that can answer for this city, side by side."""
+    place = resolve_place(city, timeout)
+    tz = zone(tz_name or place.get("timezone"))
+    today = datetime.now(tz).date()
+    method_key, madhab, names, confidence = settings_for(place, method_key, madhab, names)
+
+    columns = []
+    local_label = "islom.uz" if method_key == "uzbekistan" and place.get("uzbek") \
+        else "calculated"
+    try:
+        columns.append((local_label, prayer_times(today, place["latitude"],
+                                                  place["longitude"],
+                                                  METHODS[method_key], madhab)))
+    except Exception as exc:
+        print("%s failed: %s" % (local_label, exc))
+
+    if place.get("uzbek"):
+        try:
+            columns.append(("namozvaqti", from_namozvaqti(city, today, timeout, tz)[0]))
+        except Exception as exc:
+            print("namozvaqti.uz failed: %s" % exc)
+    else:
+        try:
+            columns.append(("aladhan", from_aladhan(place, today, timeout,
+                                                    METHODS[method_key], madhab, tz)))
+        except Exception as exc:
+            print("aladhan.com failed: %s" % exc)
+
+    labels = LABELS.get(names, LABELS["en"])
+    print("%s, %s  --  %s, %s asr" % (place["name"], place.get("country", ""),
+                                      METHODS[method_key]["label"], madhab))
+    print("%-10s %s" % ("", "  ".join("%-11s" % name for name, _ in columns)))
+    for key in PRAYERS:
+        cells = []
+        for _, times in columns:
+            moment = times.get(key)
+            cells.append("%-11s" % (moment.astimezone(tz).strftime("%H:%M") if moment else "--:--"))
+        shown = [c.strip() for c in cells]
+        flag = "  <- differs" if len(set(shown)) > 1 else ""
+        print("%-10s %s%s" % (labels[key], "  ".join(cells), flag))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--city", default="",
+                        help="any city; empty or \"auto\" detects it (default: auto)")
+    parser.add_argument("--method", default="auto",
+                        choices=["auto"] + sorted(METHODS),
+                        help="calculation method (default: auto, by country)")
+    parser.add_argument("--madhab", default="auto", choices=("auto", "shafi", "hanafi"),
+                        help="asr shadow rule (default: auto, by method)")
+    parser.add_argument("--names", default="auto", choices=("auto", "en", "uz", "ar"),
+                        help="prayer names (default: auto, by country)")
+    parser.add_argument("--timezone", default="",
+                        help="IANA zone to print times in (default: the city's)")
+    parser.add_argument("--source", default="auto",
+                        choices=("auto", "calculated", "namozvaqti", "aladhan"),
+                        help="pin a single source instead of the fallback chain")
+    parser.add_argument("--timeout", type=float, default=8.0)
+    parser.add_argument("--offline", action="store_true",
+                        help="never touch the network; use cached coordinates")
+    parser.add_argument("--check", action="store_true",
+                        help="print every available source side by side and exit")
+    parser.add_argument("--list-methods", action="store_true")
+    parser.add_argument("--pretty", action="store_true")
+    args = parser.parse_args()
+
+    if args.list_methods:
+        for key in sorted(METHODS):
+            print("%-22s %s" % (key, METHODS[key]["label"]))
+        return 0
+
+    if args.check:
+        compare(args.city, args.timeout, args.method, args.madhab,
+                args.names, args.timezone)
+        return 0
+
+    payload = resolve(args.city, args.source, args.timeout, args.method,
+                      args.madhab, args.names, args.timezone,
+                      allow_network=not args.offline)
+
+    if payload.get("ok") and not payload.get("stale"):
+        write_cache(cache_key(args.city, payload.get("method", args.method),
+                              payload.get("madhab", args.madhab)), payload)
+
+    json.dump(payload, sys.stdout, ensure_ascii=False,
+              indent=2 if args.pretty else None)
+    sys.stdout.write("\n")
+    return 0 if payload.get("ok") else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

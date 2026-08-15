@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "id": "nurmatov.prayer-times",
+  "name": "Prayer Times",
+  "version": "1.0.0",
+  "author": "nurmatov",
+  "description": "Next prayer in the bar, with the whole day in a popup. Uzbekistan is served by islom.uz, everywhere else by the standard calculation methods.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Prayer Times",
+    "description": "Next prayer and a countdown, with the day's times in a popup",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "city": "",
+      "method": "auto",
+      "madhab": "auto",
+      "names": "auto",
+      "display": "next",
+      "icon": "",
+      "urgentMinutes": 15,
+      "refreshMinutes": 30,
+      "timeFormat": "auto"
+    },
+    "schema": [
+      {
+        "key": "city",
+        "type": "string",
+        "label": "City",
+        "description": "Leave empty to detect automatically (weather widget location, then IP). Any city worldwide; Uzbek cities use islom.uz's own coordinates."
+      },
+      {
+        "key": "method",
+        "type": "string",
+        "label": "Calculation method",
+        "description": "auto, uzbekistan, muslim-world-league, egyptian, karachi, umm-al-qura, dubai, moonsighting, north-america, kuwait, qatar, singapore, tehran, turkey, russia"
+      },
+      {
+        "key": "madhab",
+        "type": "string",
+        "label": "Asr rule",
+        "description": "auto, shafi (shadow x1) or hanafi (shadow x2)"
+      },
+      {
+        "key": "names",
+        "type": "string",
+        "label": "Prayer names",
+        "description": "auto, en (Fajr, Dhuhr...), uz (Bomdod, Peshin...) or ar"
+      },
+      {
+        "key": "display",
+        "type": "string",
+        "label": "Pill shows",
+        "description": "next (name and time), countdown, both, or time"
+      },
+      {
+        "key": "icon",
+        "type": "string",
+        "label": "Icon",
+        "description": "Glyph shown before the label; empty for none"
+      },
+      {
+        "key": "urgentMinutes",
+        "type": "number",
+        "label": "Highlight within (minutes)",
+        "description": "How close the next prayer must be before the pill switches to a countdown and turns urgent"
+      },
+      {
+        "key": "refreshMinutes",
+        "type": "number",
+        "label": "Refresh every (minutes)"
+      },
+      {
+        "key": "timeFormat",
+        "type": "string",
+        "label": "Clock",
+        "description": "auto, 12 or 24"
+      }
+    ]
+  }
+}

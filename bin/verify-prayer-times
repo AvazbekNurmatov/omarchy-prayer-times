@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Measures how far this plugin's times drift from independent references.
+
+Two tiers, which prove different things. Keeping them apart matters, because
+only the second one can justify calling a country's times "accurate".
+
+  Tier A  engine check.  Computes locally, then asks Aladhan for the same
+          place with the SAME method and school. Aladhan is an independent
+          implementation, so agreement means the astronomy and the method's
+          parameters are right. It says NOTHING about whether that method is
+          the one the country's authority actually uses -- both sides are
+          being told which convention to apply.
+
+  Tier B  authority check.  Compares against the table the country's own
+          religious authority publishes. This is the only tier that can
+          promote a COUNTRY_DEFAULTS entry from "default" to "authority",
+          and it needs a hand-written adapter per country.
+
+A wrong madhab shows up as roughly an hour on Asr and a wrong method as ten
+to twenty minutes, while implementation noise between two correct engines is
+a minute or two. The tolerance sits between those.
+
+  bin/verify-prayer-times                 # both tiers, every country
+  bin/verify-prayer-times --tier a        # engine check only (fast, no chromium)
+  bin/verify-prayer-times --country PK
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("pt", os.path.join(HERE, "omarchy-prayer-times"))
+pt = importlib.util.module_from_spec(importlib.util.spec_from_loader("pt", loader))
+loader.exec_module(pt)
+
+# A city per country the defaults table covers, used as the sample point.
+REFERENCE_CITIES = {
+    "UZ": "Tashkent", "PK": "Karachi", "IN": "Delhi", "BD": "Dhaka", "AF": "Kabul",
+    "KZ": "Almaty", "KG": "Bishkek", "TJ": "Dushanbe", "TM": "Ashgabat",
+    "SA": "Mecca", "YE": "Sanaa", "AE": "Dubai", "KW": "Kuwait City", "QA": "Doha",
+    "BH": "Manama", "OM": "Muscat", "EG": "Cairo", "JO": "Amman", "TR": "Istanbul",
+    "IR": "Tehran", "RU": "Kazan", "MA": "Casablanca", "DZ": "Algiers", "TN": "Tunis",
+    "MY": "Kuala Lumpur", "ID": "Jakarta", "SG": "Singapore", "US": "New York",
+    "CA": "Toronto", "FR": "Paris", "PT": "Lisbon",
+}
+
+# Two correct implementations still round differently; anything past this is a
+# disagreement about convention, not about arithmetic.
+TOLERANCE_MIN = 3
+
+CHECKED = ["fajr", "sunrise", "dhuhr", "asr", "maghrib", "isha"]
+
+
+def minutes_apart(a, b):
+    """Signed minutes between two HH:MM strings, tolerant of midnight wrap."""
+    if not a or not b:
+        return None
+    (ah, am), (bh, bm) = (int(x) for x in a.split(":")), (int(x) for x in b.split(":"))
+    delta = (ah * 60 + am) - (bh * 60 + bm)
+    if delta > 720:
+        delta -= 1440
+    elif delta < -720:
+        delta += 1440
+    return delta
+
+
+def local_times(place, tz, today, method_key, madhab, neutralise_presentation=False):
+    method = pt.METHODS[method_key]
+    if neutralise_presentation and method.get("presentation_offset"):
+        # Tier A is an engine check, and a local authority's display habit
+        # (islom.uz showing Shom four minutes late) is not something a generic
+        # reference implements. Drop it here so it cannot mask a real fault --
+        # Tier B is where that offset gets confirmed.
+        method = dict(method, presentation_offset=0)
+    computed = pt.prayer_times(today, place["latitude"], place["longitude"], method, madhab)
+    return {k: v.astimezone(tz).strftime("%H:%M")
+            for k, v in computed.items() if v and k in CHECKED}
+
+
+def aladhan_times(place, tz, today, method_key, madhab):
+    times = pt.from_aladhan(place, today, 15, pt.METHODS[method_key], madhab, tz)
+    return {k: v.astimezone(tz).strftime("%H:%M") for k, v in times.items()}
+
+
+# ---------------------------------------------------------------------------
+# Tier B adapters: one per country, reading that authority's published table.
+# ---------------------------------------------------------------------------
+
+def authority_uz(_place, _tz, today):
+    """islom.uz renders its table in the browser, so it has to be rendered.
+
+    Returns the times exactly as a visitor to https://islom.uz/taqvim sees
+    them, which is what Uzbek users are checking their watch against.
+    """
+    if today != datetime.now().date():
+        raise RuntimeError("islom.uz only publishes today on /taqvim")
+
+    out = subprocess.run(
+        ["chromium", "--headless", "--disable-gpu", "--no-sandbox",
+         "--virtual-time-budget=40000", "--dump-dom", "https://islom.uz/taqvim"],
+        capture_output=True, text=True, timeout=180)
+    html = out.stdout
+    if not html:
+        raise RuntimeError("chromium returned nothing")
+
+    # Cards read "<label> <HH:MM>", in the page's Cyrillic labels.
+    wanted = {"fajr": "Бомдод", "sunrise": "Қуёш", "dhuhr": "Пешин",
+              "asr": "Аср", "maghrib": "Шом", "isha": "Хуфтон"}
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", text)
+
+    found = {}
+    for key, label in wanted.items():
+        m = re.search(re.escape(label) + r"\s*([0-2]?\d:[0-5]\d)", text)
+        if m:
+            found[key] = m.group(1)
+    if len(found) < 5:
+        raise RuntimeError("could not read the table (page layout changed?)")
+    return found
+
+
+AUTHORITIES = {"UZ": ("islom.uz/taqvim", authority_uz)}
+
+
+# ---------------------------------------------------------------------------
+
+def run_country(code, tier, today_override=None):
+    city = REFERENCE_CITIES.get(code)
+    method_key, madhab, flag = pt.COUNTRY_DEFAULTS[code]
+    place = pt.resolve_place(city, 15)
+    tz = pt.zone(place.get("timezone"))
+    today = today_override or datetime.now(tz).date()
+
+    rows = []
+
+    mine = local_times(place, tz, today, method_key, madhab)
+    mine_engine = local_times(place, tz, today, method_key, madhab,
+                              neutralise_presentation=True)
+
+    if tier in ("a", "all"):
+        for attempt in range(2):
+            try:
+                ref = aladhan_times(place, tz, today, method_key, madhab)
+                rows.append(("A", "aladhan (same method)", ref, mine_engine))
+                break
+            except Exception as exc:
+                if attempt:
+                    rows.append(("A", "aladhan FAILED: %s" % str(exc)[:34], None, None))
+
+    if tier in ("b", "all") and code in AUTHORITIES:
+        name, fetch = AUTHORITIES[code]
+        try:
+            rows.append(("B", name, fetch(place, tz, today), mine))
+        except Exception as exc:
+            rows.append(("B", "%s FAILED: %s" % (name, str(exc)[:34]), None, None))
+
+    return {
+        "code": code, "city": city, "method": method_key, "madhab": madhab,
+        "flag": flag, "mine": mine, "rows": rows,
+    }
+
+
+def report(results):
+    worst_overall = 0
+    tier_b_seen = False
+    print("%-4s %-14s %-20s %-7s %-10s %-22s %s"
+          % ("cc", "city", "method", "asr", "flag", "reference", "drift (minutes)"))
+    print("-" * 118)
+
+    for r in results:
+        printed_head = False
+        for tier, label, ref, mine in r["rows"]:
+            head = ("%-4s %-14s %-20s %-7s %-10s"
+                    % (r["code"], r["city"][:14], r["method"][:20], r["madhab"], r["flag"])
+                    if not printed_head else " " * 58)
+            printed_head = True
+
+            if ref is None:
+                print("%s %-22s %s" % (head, label[:22], "-"))
+                continue
+
+            diffs = {}
+            for key in CHECKED:
+                d = minutes_apart(mine.get(key), ref.get(key))
+                if d is not None:
+                    diffs[key] = d
+            worst = max((abs(v) for v in diffs.values()), default=0)
+            worst_overall = max(worst_overall, worst) if tier == "A" else worst_overall
+            if tier == "B":
+                tier_b_seen = True
+
+            detail = " ".join("%s%+d" % (k[:3], v) for k, v in diffs.items() if v)
+            verdict = "ok" if worst <= TOLERANCE_MIN else "DRIFT %dm" % worst
+            print("%s %-22s %-10s %s" % (head, ("[%s] %s" % (tier, label))[:22],
+                                         verdict, detail or "exact"))
+
+    print("-" * 118)
+    print("Tier A tolerance %d min. Tier A agreement means the engine and the method "
+          "parameters are right." % TOLERANCE_MIN)
+    print("It does NOT confirm the country uses that method -- only Tier B can, and "
+          "only %d country/countries have an adapter."
+          % len(AUTHORITIES))
+    if not tier_b_seen:
+        print("No Tier B run: every entry below stays flagged as unverified.")
+    return worst_overall
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--tier", default="all", choices=("a", "b", "all"))
+    ap.add_argument("--country", default="", help="ISO code, e.g. PK")
+    ap.add_argument("--date", default="", help="YYYY-MM-DD (Tier A only)")
+    args = ap.parse_args()
+
+    codes = [args.country.upper()] if args.country else [
+        c for c in pt.COUNTRY_DEFAULTS if c in REFERENCE_CITIES]
+    when = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else None
+
+    results = []
+    for code in codes:
+        try:
+            results.append(run_country(code, args.tier, when))
+        except Exception as exc:
+            print("%-4s could not run: %s" % (code, exc), file=sys.stderr)
+
+    worst = report(results)
+    return 1 if worst > TOLERANCE_MIN else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
