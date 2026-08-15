@@ -135,8 +135,19 @@ Panel {
     return url.indexOf("file://") === 0 ? url.substring(7) : url
   }
 
+  // A settings change that lands while the first fetch is still in flight
+  // must not be dropped: at shell startup the widget runs once before its
+  // settings arrive, so that first reading is for the auto-detected location
+  // rather than the configured one, and nothing else would correct it until
+  // the refresh timer came round half an hour later.
+  property bool refreshPending: false
+
   function refresh() {
-    if (fetchProc.running) return
+    if (fetchProc.running) {
+      refreshPending = true
+      return
+    }
+    refreshPending = false
     fetchProc.command = [
       scriptPath,
       "--city", root.city,
@@ -204,8 +215,12 @@ Panel {
     // A run that never returns would freeze the pill until the shell restarts,
     // since a Process already running cannot be re-run.
     onRunningChanged: {
-      if (running) stallTimer.restart()
-      else stallTimer.stop()
+      if (running) {
+        stallTimer.restart()
+        return
+      }
+      stallTimer.stop()
+      if (root.refreshPending) Qt.callLater(root.refresh)
     }
     stdout: StdioCollector {
       waitForEnd: true
